@@ -55,9 +55,6 @@ COLUMNS = [
 ]
 
 
-# --------------------------------------------------------------------------- #
-# Shared, per-endpoint rate limiting and HTTP client
-# --------------------------------------------------------------------------- #
 def _parse_retry_after(value: str | None) -> float | None:
     """Parse Retry-After as delta seconds or an HTTP date (capped at 5 minutes)."""
     if not value:
@@ -200,8 +197,6 @@ class VeracodeClient:
             s = requests.Session()
             s.auth = RequestsAuthPluginVeracodeHMAC()
             s.headers["User-Agent"] = "veracode-scan-compare/1.1"
-            # Retries are performed here, not by urllib3: each request must receive
-            # a fresh HMAC signature (timestamp + nonce) to avoid replay rejection.
             self._local.session = s
         return s
 
@@ -255,7 +250,6 @@ class VeracodeClient:
 
             r.raise_for_status()
             body = r.content
-            # detailedreport.do may return a raw gzip body; requests usually decodes it.
             if body[:2] == b"\x1f\x8b":
                 body = gzip.decompress(body)
             return body
@@ -271,9 +265,6 @@ class VeracodeClient:
         return self.limiter.report()
 
 
-# --------------------------------------------------------------------------- #
-# Data model
-# --------------------------------------------------------------------------- #
 @dataclass
 class ScanCounts:
     build_id: int
@@ -281,7 +272,7 @@ class ScanCounts:
     published: datetime
     version: str
     sast: dict[int, int]
-    sca: dict[int, int] | None  # None = no SCA results in this build
+    sca: dict[int, int] | None
     sast_status_breakdown: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
@@ -295,14 +286,11 @@ class AppResult:
     notes: list[str] = field(default_factory=list)
 
 
-# --------------------------------------------------------------------------- #
-# Parsing
-# --------------------------------------------------------------------------- #
 def _parse_date(s: str | None) -> datetime | None:
     if not s:
         return None
     s = s.strip()
-    try:  # Veracode XML format: "2019-08-13 18:08:35 UTC"
+    try:
         return datetime.strptime(s.removesuffix(" UTC"), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
     except ValueError:
         pass
@@ -326,7 +314,7 @@ def parse_build_list(xml_bytes: bytes) -> list[int]:
         raise RuntimeError(f"getbuildlist error: {(root.text or '').strip()}")
     ids = {_int(b.get("build_id")) for b in root.iter() if _local(b.tag) == "build"}
     ids.discard(-1)
-    return sorted(ids, reverse=True)  # newest first
+    return sorted(ids, reverse=True)
 
 
 def _local(tag: str) -> str:
@@ -350,7 +338,6 @@ def parse_detailed_report(
 
     warnings: list[str] = []
 
-    # ---- SAST -----------------------------------------------------------------
     sast = {CRITICAL: 0, HIGH: 0}
     breakdown: dict[str, int] = {}
     seen: set[str] = set()
@@ -376,7 +363,6 @@ def parse_detailed_report(
         if sev in sast:
             sast[sev] += 1
 
-    # Self-check against the report's own totals (static + dynamic in this report).
     dyn_open = dyn_open_nm = 0
     for flaw in root.findall("x:severity/x:category/x:cwe/x:dynamicflaws/x:flaw", NS):
         if (flaw.get("remediation_status") or "").lower() == "fixed":
@@ -393,7 +379,6 @@ def parse_detailed_report(
             f"report flaws_not_mitigated={tnm}"
         )
 
-    # ---- SCA ------------------------------------------------------------------
     sca: dict[int, int] | None = None
     sca_node = root.find("x:software_composition_analysis", NS)
     if sca_node is not None:
@@ -427,9 +412,6 @@ def parse_detailed_report(
     )
 
 
-# --------------------------------------------------------------------------- #
-# Collection
-# --------------------------------------------------------------------------- #
 def list_applications(client: VeracodeClient, page_size: int = 100) -> list[tuple[str, int]]:
     apps: list[tuple[str, int]] = []
     page = 0
@@ -469,14 +451,14 @@ def collect_app(
     for build_id in builds[:max_builds]:
         try:
             body = client.get_xml("detailedreport.do", {"build_id": build_id})
-        except Exception as e:  # incl. 403 on a team-restricted app: note it, keep going
+        except Exception as e:
             res.notes.append(f"build {build_id}: report failed ({e})")
             continue
         sc = parse_detailed_report(body, build_id, include_mitigated)
         if sc is None:
             continue
         key = sc.static_unit_id or f"{sc.published.isoformat()}|{sc.version}"
-        if key in seen_units:  # same static analysis surfaced via another build
+        if key in seen_units:
             continue
         seen_units.add(key)
         if save_xml:
@@ -500,9 +482,6 @@ def collect_app(
     return res
 
 
-# --------------------------------------------------------------------------- #
-# Output
-# --------------------------------------------------------------------------- #
 def _delta(prev: int | None, latest: int | None) -> int | None:
     if prev is None or latest is None:
         return None
@@ -584,9 +563,6 @@ def write_xlsx(rows: list[dict], path: Path) -> None:
     wb.save(path)
 
 
-# --------------------------------------------------------------------------- #
-# CLI
-# --------------------------------------------------------------------------- #
 def select_apps(apps: Iterable[tuple[str, int]], patterns: list[str]) -> list[tuple[str, int]]:
     if not patterns:
         return list(apps)
